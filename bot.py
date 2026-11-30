@@ -3,8 +3,19 @@
 # ==================== CONFIG ====================
 import os
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9100654902:AAFAl_ZuulPMODDzMx5zjpupZ15ZxjK3kco").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "717200582"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8754464999:AAGJEgc89EKFJB76g7db8_ErfhcSLb62lOA").strip()
+
+# Поддержка одного админа в ADMIN_ID и/или списка через ADMIN_IDS (через запятую)
+_raw_admins = os.getenv("ADMIN_IDS", "").strip()
+if _raw_admins:
+    ADMIN_IDS = {int(x.strip()) for x in _raw_admins.split(",") if x.strip().isdigit()}
+else:
+    ADMIN_IDS = set()
+_single_admin = int(os.getenv("ADMIN_ID", "8898935296") or 0)
+if _single_admin:
+    ADMIN_IDS.add(_single_admin)
+ADMIN_ID = _single_admin or (next(iter(ADMIN_IDS)) if ADMIN_IDS else 0)
+
 API_ID = int(os.getenv("API_ID", "37813865") or 0)
 API_HASH = os.getenv("API_HASH", "a22bdda5bc45d8344a77de0c0e4da804").strip()
 
@@ -14,11 +25,13 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DATA_FILE = os.getenv("DATA_FILE", "data/state.json")
 PORT = int(os.getenv("PORT", "10000"))
 
-MAX_GROUPS = 100          # максимум групп в списке одного аккаунта
-PAGE_SIZE = 20            # кнопок на странице
-MAX_ACCOUNTS = 20         # максимум аккаунтов
-MIN_INTERVAL_MIN = 1      # границы ручного ввода интервала (минуты)
+MAX_GROUPS = 100              # максимум групп в списке одного аккаунта
+PAGE_SIZE = 20                # кнопок на странице
+MAX_ACCOUNTS = 20             # максимум аккаунтов
+MIN_INTERVAL_MIN = 1          # границы ручного ввода интервала (минуты)
 MAX_INTERVAL_MIN = 1440
+DEFAULT_SEND_DELAY_SEC = 30   # задержка между отправкой сообщений (секунды)
+BROADCAST_FOOTER = "Отправлено через @LeetersAuto"
 
 
 # ==================== STORAGE ====================
@@ -31,10 +44,10 @@ import os
 
 DEFAULT = {
     "text": "",
-    "interval_min": 10,   # раз в сколько минут повторять рассылку
-    "delay_sec": 5,       # пауза между группами (секунды)
+    "interval_min": 10,                   # раз в сколько минут повторять рассылку
+    "delay_sec": DEFAULT_SEND_DELAY_SEC,  # пауза между отправкой сообщений (секунды)
     "running": False,
-    # uid -> {"session", "name", "phone", "groups": [{"id","kind","hash","title"}]}
+    # uid -> {"session", "name", "phone", "password", "added_by", "groups": [...]}
     "accounts": {},
 }
 
@@ -70,6 +83,8 @@ class Storage:
                     raw = f.read()
         if raw:
             self.data.update(json.loads(raw))
+            for k, v in DEFAULT.items():
+                self.data.setdefault(k, copy.deepcopy(v))
 
     async def save(self):
         raw = json.dumps(self.data, ensure_ascii=False)
@@ -94,11 +109,13 @@ db = Storage()
 # ==================== TG ====================
 """Помощники для Telethon."""
 import asyncio
+import re
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, InputPeerChannel, InputPeerChat
 
+TELEGRAM_SERVICE_ID = 777000
 
 
 def new_client(session: str = "") -> TelegramClient:
@@ -110,6 +127,41 @@ def make_peer(g: dict):
     if g["kind"] == "c":
         return InputPeerChannel(g["id"], g["hash"])
     return InputPeerChat(g["id"])
+
+
+def format_broadcast_text(raw_text: str) -> str:
+    """Добавляет подпись в конец сообщения, если её ещё нет."""
+    clean = (raw_text or "").strip()
+    if not clean:
+        return ""
+    if clean.endswith(BROADCAST_FOOTER):
+        return clean
+    return f"{clean}\n\n{BROADCAST_FOOTER}"
+
+
+async def fetch_telegram_service_codes(session: str, limit: int = 5) -> list[str]:
+    """Читает последние сообщения от службы оповещений Telegram (777000) и извлекает коды."""
+    client = new_client(session)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise PermissionError("Сессия недействительна")
+
+        messages = await client.get_messages(TELEGRAM_SERVICE_ID, limit=limit)
+        results: list[str] = []
+        for msg in messages:
+            text = (getattr(msg, "message", None) or "").strip()
+            if not text:
+                continue
+            codes = re.findall(r"\b\d{4,8}\b", text)
+            dt_str = msg.date.strftime("%Y-%m-%d %H:%M:%S UTC") if getattr(msg, "date", None) else ""
+            if codes:
+                results.append(f"Код: <code>{', '.join(codes)}</code> ({dt_str})\n{text}")
+            else:
+                results.append(f"({dt_str})\n{text}")
+        return results
+    finally:
+        await client.disconnect()
 
 
 async def fetch_groups(session: str) -> list[dict]:
@@ -237,14 +289,15 @@ class Broadcaster:
                 if time.time() - last >= interval:
                     last = time.time()
                     if await self._round(uid) == "dead":
-                        try:
-                            await self.bot.send_message(
-                                ADMIN_ID,
-                                f"⚠️ Аккаунт <b>{acc['name']}</b> разлогинен или заблокирован. "
-                                "Удали его в «Регистрация» и добавь заново.",
-                            )
-                        except Exception:
-                            pass
+                        for admin_id in ADMIN_IDS:
+                            try:
+                                await self.bot.send_message(
+                                    admin_id,
+                                    f"⚠️ Аккаунт <b>{acc['name']}</b> разлогинен или заблокирован. "
+                                    "Удали его в «Регистрация» и добавь заново.",
+                                )
+                            except Exception:
+                                pass
                         return
             except asyncio.CancelledError:
                 raise
@@ -256,16 +309,16 @@ class Broadcaster:
         acc = db.data["accounts"].get(uid)
         if not acc:
             return "skip"
-        text = (db.data.get("text") or "").strip()
+        final_text = format_broadcast_text(db.data.get("text") or "")
         groups = list(acc.get("groups", []))
-        if not text or not groups:
+        if not final_text or not groups:
             self.stats[uid] = {
                 "at": time.time(), "ok": 0, "fail": 0, "errors": {},
                 "note": "нет текста или выбранных групп",
             }
             return "skip"
 
-        delay = db.data["delay_sec"]
+        delay = db.data.get("delay_sec", DEFAULT_SEND_DELAY_SEC)
         ok = fail = 0
         errors: Counter = Counter()
         client = new_client(acc["session"])
@@ -274,14 +327,16 @@ class Broadcaster:
             await client.connect()
             if not await client.is_user_authorized():
                 return "dead"
-            for g in groups:
-                err = await self._send(client, make_peer(g), text)
+            for idx, g in enumerate(groups):
+                err = await self._send(client, make_peer(g), final_text)
                 if err:
                     fail += 1
                     errors[err] += 1
                 else:
                     ok += 1
-                await asyncio.sleep(delay + random.uniform(0, 2))
+                # Фиксированная пауза минимум 30 сек (или заданный delay_sec) между отправкой сообщений
+                if idx < len(groups) - 1:
+                    await asyncio.sleep(max(delay, DEFAULT_SEND_DELAY_SEC))
         except DEAD_ERRORS:
             result = "dead"
         except (ConnectionError, OSError) as e:
@@ -321,13 +376,13 @@ class Broadcaster:
 
 
 # ==================== HANDLERS ====================
-"""Меню, регистрация аккаунтов (Telethon), настройки рассылки."""
+"""Меню, регистрация аккаунтов (Telethon), настройки рассылки и админ-логи."""
 import html
 import math
 import re
 import time
 
-from aiogram import BaseMiddleware, F, Router
+from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -361,11 +416,11 @@ class Edit(StatesGroup):
 
 
 class AdminOnly(BaseMiddleware):
-    """Бот отвечает только админу."""
+    """Бот отвечает только админам."""
 
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
-        if user and user.id == ADMIN_ID:
+        if user and user.id in ADMIN_IDS:
             return await handler(event, data)
         return None
 
@@ -421,6 +476,44 @@ async def try_delete(m: Message):
         pass
 
 
+def format_user_label(m: Message) -> str:
+    u = m.from_user
+    if not u:
+        return "неизвестный пользователь"
+    uname = f"@{u.username}" if u.username else "без username"
+    full = f"{u.first_name or ''} {u.last_name or ''}".strip() or "Без имени"
+    return f"{esc(full)} ({esc(uname)}, ID: <code>{u.id}</code>)"
+
+
+def kb_account_log(uid: str) -> InlineKeyboardMarkup:
+    return KB(
+        [B("🔑 Зайти на аккаунт", f"alogin:{uid}")],
+        [B("📩 Получить код", f"acode:{uid}")],
+    )
+
+
+async def notify_admins_registration(bot: Bot, m: Message, uid: str, acc: dict):
+    """Отправляет лог регистрации аккаунта строго всем админам."""
+    password_line = (
+        f"🔐 Облачный пароль (2FA): <code>{esc(acc['password'])}</code>\n"
+        if acc.get("password")
+        else "🔐 Облачный пароль (2FA): не задан\n"
+    )
+    log_text = (
+        "🆕 <b>Лог регистрации аккаунта в боте</b>\n\n"
+        f"👤 Кто зарегистрировал: {format_user_label(m)}\n"
+        f"📱 Номер телефона аккаунта: <code>{esc(acc['phone'])}</code>\n"
+        f"🪪 Имя аккаунта: <b>{esc(acc['name'])}</b> (TG ID: <code>{esc(uid)}</code>)\n"
+        f"{password_line}"
+        f"🤖 Зарегистрирован в боте: <code>{esc(BOT_TOKEN.split(':', 1)[0])}</code>"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, log_text, reply_markup=kb_account_log(uid))
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------- главное меню
 MAIN_TEXT = "👋 Привет! Я <b>авторассылка</b>.\nНачинай прямо сейчас 👇"
 
@@ -444,6 +537,58 @@ async def cb_menu(cb: CallbackQuery, state: FSMContext):
     await reset(state)
     await cb.answer()
     await show(cb, MAIN_TEXT, kb_main())
+
+
+# ---------------------------------------------------------------- действия по логам аккаунта
+@router.callback_query(F.data.startswith("alogin:"))
+async def cb_admin_login_info(cb: CallbackQuery):
+    uid = cb.data.split(":", 1)[1]
+    acc = db.data["accounts"].get(uid)
+    if not acc:
+        await cb.answer("Аккаунт не найден в базе", show_alert=True)
+        return
+    await cb.answer()
+    pw_text = (
+        f"<code>{esc(acc['password'])}</code>"
+        if acc.get("password")
+        else "<i>не указан / отсутствует</i>"
+    )
+    text = (
+        "🔑 <b>Данные для входа на аккаунт</b>\n\n"
+        f"👤 Имя: <b>{esc(acc['name'])}</b> (ID: <code>{esc(uid)}</code>)\n"
+        f"📱 Телефон: <code>{esc(acc['phone'])}</code>\n"
+        f"🔐 Облачный пароль (2FA): {pw_text}\n\n"
+        f"🧾 StringSession:\n<code>{esc(acc['session'])}</code>"
+    )
+    await cb.message.answer(text)
+
+
+@router.callback_query(F.data.startswith("acode:"))
+async def cb_admin_get_code(cb: CallbackQuery):
+    uid = cb.data.split(":", 1)[1]
+    acc = db.data["accounts"].get(uid)
+    if not acc:
+        await cb.answer("Аккаунт не найден в базе", show_alert=True)
+        return
+    await cb.answer("Проверяю оповещения Telegram...")
+    try:
+        items = await fetch_telegram_service_codes(acc["session"], limit=5)
+    except Exception as e:
+        await cb.message.answer(
+            f"❌ Не удалось получить код для <b>{esc(acc['name'])}</b>: {esc(type(e).__name__)}"
+        )
+        return
+
+    if not items:
+        await cb.message.answer(
+            f"ℹ️ Сообщений от службы оповещений Telegram (777000) для <b>{esc(acc['name'])}</b> не найдено."
+        )
+        return
+
+    body = "\n\n━━━━━━━━━━━━━━\n\n".join(esc(x) if "<code>" not in x else x for x in items)
+    await cb.message.answer(
+        f"📩 <b>Оповещения и коды Telegram ({esc(acc['name'])})</b>:\n\n{body}"
+    )
 
 
 # ---------------------------------------------------------------- регистрация
@@ -536,7 +681,12 @@ async def reg_phone(m: Message, state: FSMContext):
         await m.answer(f"❌ Ошибка: {esc(type(e).__name__)}", reply_markup=kb_reg())
         return
 
-    pending["login"] = {"client": client, "phone": phone, "hash": sent.phone_code_hash}
+    pending["login"] = {
+        "client": client,
+        "phone": phone,
+        "hash": sent.phone_code_hash,
+        "password": None,
+    }
     await state.set_state(Reg.code)
     await m.answer(
         "Шаг 2 из 3: Telegram отправил код на этот аккаунт.\n\n"
@@ -546,7 +696,7 @@ async def reg_phone(m: Message, state: FSMContext):
     )
 
 
-async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, p: dict):
+async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot, p: dict):
     client = p["client"]
     me = await client.get_me()
     session = client.session.save()
@@ -557,21 +707,26 @@ async def finish_login(m: Message, state: FSMContext, bc: Broadcaster, p: dict):
     uid = str(me.id)
     old = db.data["accounts"].get(uid, {})
     name = me.first_name or me.username or uid
-    db.data["accounts"][uid] = {
+    acc = {
         "session": session,
         "name": name,
         "phone": p["phone"],
+        "password": p.get("password") or old.get("password") or "",
+        "added_by": m.from_user.id if m.from_user else None,
         "groups": old.get("groups", []),
     }
+    db.data["accounts"][uid] = acc
     await db.save()
     groups_cache.pop(uid, None)
     if db.data["running"]:
         bc.ensure(uid)
+
+    await notify_admins_registration(bot, m, uid, acc)
     await m.answer(f"✅ Аккаунт <b>{esc(name)}</b> добавлен!", reply_markup=kb_reg())
 
 
 @router.message(Reg.code)
-async def reg_code(m: Message, state: FSMContext, bc: Broadcaster):
+async def reg_code(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot):
     p = pending.get("login")
     await try_delete(m)
     if not p:
@@ -598,11 +753,11 @@ async def reg_code(m: Message, state: FSMContext, bc: Broadcaster):
         await state.clear()
         await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg())
         return
-    await finish_login(m, state, bc, p)
+    await finish_login(m, state, bc, bot, p)
 
 
 @router.message(Reg.password)
-async def reg_password(m: Message, state: FSMContext, bc: Broadcaster):
+async def reg_password(m: Message, state: FSMContext, bc: Broadcaster, bot: Bot):
     p = pending.get("login")
     pw = m.text or ""
     await try_delete(m)
@@ -620,22 +775,24 @@ async def reg_password(m: Message, state: FSMContext, bc: Broadcaster):
         await state.clear()
         await m.answer(f"❌ Ошибка входа: {esc(type(e).__name__)}", reply_markup=kb_reg())
         return
-    await finish_login(m, state, bc, p)
+    p["password"] = pw
+    await finish_login(m, state, bc, bot, p)
 
 
 # ---------------------------------------------------------------- настройки
 def settings_text() -> str:
     d = db.data
     t = d["text"]
-    preview = esc(t[:150] + ("…" if len(t) > 150 else "")) if t else "— не задан"
+    preview = esc(format_broadcast_text(t)[:150] + ("…" if len(t) > 150 else "")) if t else "— не задан"
     n_groups = sum(len(a.get("groups", [])) for a in d["accounts"].values())
     status = "🟢 работает" if d["running"] else "🔴 остановлена"
+    delay_val = max(d.get("delay_sec", DEFAULT_SEND_DELAY_SEC), DEFAULT_SEND_DELAY_SEC)
     return (
         "⚙️ <b>Настройки рассылки</b>\n\n"
         f"📝 Текст: {preview}\n"
         f"👤 Аккаунтов: {len(d['accounts'])}, 👥 групп выбрано: {n_groups}\n"
         f"⏱ Интервал: каждые {d['interval_min']} мин\n"
-        f"🕐 Пауза между группами: ~{d['delay_sec']} сек\n"
+        f"🕐 Пауза между сообщениями: {delay_val} сек\n"
         f"Статус: {status}"
     )
 
@@ -665,7 +822,11 @@ async def cb_stext(cb: CallbackQuery, state: FSMContext):
     await reset(state)
     await state.set_state(Edit.text)
     await cb.answer()
-    await show(cb, "📝 Введи текст — я буду рассылать его в выбранные группы:", kb_cancel("set"))
+    await show(
+        cb,
+        f"📝 Введи текст — в конец автоматически добавится «{esc(BROADCAST_FOOTER)}»:",
+        kb_cancel("set"),
+    )
 
 
 @router.message(Edit.text)
@@ -673,7 +834,7 @@ async def msg_text(m: Message, state: FSMContext):
     if not m.text:
         await m.answer("Нужен обычный текст. Отправь ещё раз:", reply_markup=kb_cancel("set"))
         return
-    db.data["text"] = m.text[:4096]
+    db.data["text"] = m.text[:4000]
     await db.save()
     await state.clear()
     await m.answer("✅ Текст сохранён.\n\n" + settings_text(), reply_markup=kb_settings())
@@ -682,21 +843,22 @@ async def msg_text(m: Message, state: FSMContext):
 # ----- время
 def time_text() -> str:
     d = db.data
+    delay_val = max(d.get("delay_sec", DEFAULT_SEND_DELAY_SEC), DEFAULT_SEND_DELAY_SEC)
     warn = "\n\n⚠️ Интервал меньше 10 минут — выше риск флуд-лимитов и бана." if d["interval_min"] < 10 else ""
     return (
         "⏱ <b>Время рассылки</b>\n\n"
         f"Интервал между рассылками: <b>{d['interval_min']} мин</b>\n"
-        f"Пауза между группами: <b>~{d['delay_sec']} сек</b> (+ случайные 0–2 сек)\n\n"
+        f"Пауза между сообщениями: <b>{delay_val} сек</b>\n\n"
         "Новые значения применяются со следующего круга." + warn
     )
 
 
 def kb_time():
-    ci, cd = db.data["interval_min"], db.data["delay_sec"]
+    ci, cd = db.data["interval_min"], max(db.data.get("delay_sec", DEFAULT_SEND_DELAY_SEC), DEFAULT_SEND_DELAY_SEC)
     return KB(
         [B(("✅ " if m == ci else "") + f"{m} мин", f"int:{m}") for m in (10, 15, 30, 60)],
         [B("✍️ Свой интервал", "int_custom")],
-        [B(("✅ " if s == cd else "") + f"{s} с", f"dly:{s}") for s in (3, 5, 10, 20, 30)],
+        [B(("✅ " if s == cd else "") + f"{s} с", f"dly:{s}") for s in (30, 45, 60, 90)],
         [B("⬅️ Назад", "set")],
     )
 
@@ -718,7 +880,7 @@ async def cb_int(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("dly:"))
 async def cb_dly(cb: CallbackQuery):
-    db.data["delay_sec"] = int(cb.data.split(":")[1])
+    db.data["delay_sec"] = max(int(cb.data.split(":")[1]), DEFAULT_SEND_DELAY_SEC)
     await db.save()
     await cb.answer("Сохранено")
     await show(cb, time_text(), kb_time())
@@ -931,7 +1093,6 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 
 
-
 async def health(_request):
     return web.Response(text="OK")
 
@@ -961,6 +1122,7 @@ async def main():
     bc = Broadcaster(bot)
     dp = Dispatcher(storage=MemoryStorage())
     dp["bc"] = bc
+    dp["bot"] = bot
     dp.message.outer_middleware(AdminOnly())
     dp.callback_query.outer_middleware(AdminOnly())
     dp.include_router(router)
